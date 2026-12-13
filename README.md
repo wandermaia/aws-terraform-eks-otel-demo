@@ -13,6 +13,7 @@ Demo de observabilidade com OpenTelemetry e SigNoz rodando em Amazon EKS. O proj
 - [Aplicações](#aplicações)
 - [Banco de dados](#banco-de-dados)
 - [Pipelines CI/CD (GitHub Actions)](#pipelines-cicd-github-actions)
+- [Sequência de implantação](#sequência-de-implantação)
 - [Como executar localmente](#como-executar-localmente)
 - [Observabilidade](#observabilidade)
 - [Referências](#referências)
@@ -381,6 +382,48 @@ O workflow reutilizável `ci-cd.yml` executa dois jobs em sequência:
 | `CERTIFICATE_ARN` | ARN do certificado ACM (output do Terraform), que é usado no Ingress do frontend |
 | `DOCKERHUB_USERNAME` | Usuário do Docker Hub (evita rate limit de pull anônimo) |
 | `DOCKERHUB_TOKEN` | Access Token do Docker Hub (gerado em Account Settings → Security) |
+
+## Sequência de implantação
+
+A ordem importa. A infraestrutura precisa existir antes de qualquer aplicação, e entre as aplicações o `go-calculator` deve ser implantado primeiro. O exemplo abaixo usa o ambiente `lab` (branch `lab`, região `us-west-2`).
+
+```mermaid
+graph LR
+    P0["0. Secrets do GitHub<br/>(credenciais AWS e Docker Hub)"]
+    P1["1. Pipeline de infra<br/>(VPC, EKS, RDS, ECR, ACM, SigNoz)"]
+    P2["2. Secrets dependentes da infra<br/>(DB_HOST, CERTIFICATE_ARN)"]
+    P3["3. go-calculator<br/>(cria namespace e secret)"]
+    P4["4. joke-factor"]
+    P5["5. magic-calculator<br/>(frontend)"]
+    P6["6. Validar no SigNoz"]
+
+    P0 --> P1 --> P2 --> P3 --> P4 --> P5 --> P6
+```
+
+| Passo | O que fazer | Por que nessa ordem |
+|---|---|---|
+| 0 | Cadastrar no GitHub os secrets `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`, `DOCKERHUB_USERNAME` e `DOCKERHUB_TOKEN` | Todas as pipelines dependem deles |
+| 1 | Garantir `"lab": false` em `infra/destroy_config.json` e executar `infra-lab.yml` (push em `lab` com mudança em `infra/**` ou execução manual) | Cria VPC, EKS, RDS, ECR, Route53, ACM e o SigNoz. Sem o cluster e os repositórios ECR, nenhuma aplicação consegue ser publicada |
+| 2 | Cadastrar os secrets `DB_USER`, `DB_PASSWORD`, `DB_HOST` e `CERTIFICATE_ARN` | Só dá para obter esses valores depois do passo 1 (ver detalhes abaixo) |
+| 3 | Executar `api-lab-calculadora-api.yml` | O manifesto cria o namespace `calculator` e o secret `calculadora-api-db-secret`, que o `joke-factor` reutiliza |
+| 4 | Executar `api-lab-joke-factor.yml` | O manifesto não cria namespace nem secret próprios, então falha se o passo 3 não tiver rodado |
+| 5 | Executar `front-lab-magic-calculator.yml` | Cria o namespace `magic` e o Ingress externo. O `go-calculator` e o `joke-factor` já devem estar no ar para o fluxo completo funcionar |
+| 6 | Acessar o frontend, fazer uma soma e conferir o trace no SigNoz | Valida a cadeia completa |
+
+### Valores dos secrets que dependem da infra
+
+| Secret | Como obter |
+|---|---|
+| `DB_HOST` | `mysql-lab.wandermaia.com`, CNAME criado em `route53.tf` que aponta para o RDS (zona privada, resolvida apenas dentro da VPC) |
+| `DB_USER` e `DB_PASSWORD` | Valores definidos em `infra/locals.tf` (`database_username` e `database_password`) |
+| `CERTIFICATE_ARN` | ARN do certificado auto-assinado criado no ACM. Consulte no console do ACM da região `us-west-2` ou com `aws acm list-certificates --region us-west-2` |
+
+### Observações
+
+- **Tabelas do banco**: não é preciso criar nada manualmente. O `go-calculator` e o `joke-factor` executam `CREATE TABLE IF NOT EXISTS` na inicialização.
+- **Dependência em runtime**: o `go-calculator` chama o `joke-factor` a cada requisição, mas essa dependência não existe no deploy. Se o `joke-factor` ainda não estiver no ar, as requisições do frontend retornam erro até ele subir.
+- **Re-execução**: as pipelines de aplicação são independentes entre si depois do primeiro deploy. Alterações em `src/<app>/**` na branch `lab` disparam apenas a pipeline daquela aplicação.
+- **Destruição**: para remover tudo, altere `"lab": true` em `infra/destroy_config.json` e execute a pipeline de infra.
 
 ## Como executar localmente
 
